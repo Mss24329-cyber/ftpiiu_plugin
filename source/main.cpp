@@ -1,26 +1,29 @@
-// JDRetro Wii U plugin, version 0.6
+// JDRetro Wii U plugin, version 0.7 ("flight recorder")
 //
 // What it does (only inside Just Dance 2015, title 0005000010179100; in every other game it does nothing):
 //
 // 1) Just Dance 2015 (Wii U) asks the console's account system for one login token (nn::act::AcquireIndependentServiceToken).
 //    Pretendo's account server does not know this game and refuses (error 102-2482). This plugin answers that one call itself
-//    and hands the game a plain token. The JDRetro server accepts any token. (Same as version 0.5.)
+//    and hands the game a plain token. The JDRetro server accepts any token. (Same as versions 0.5 and 0.6.)
 //
-// 2) NEW in 0.6: a "where is the game stuck" report. In the last tests the game froze right after it accepted the JDRetro
-//    server's login answer. From the laptop side that cannot be explained, so the console itself reports on its own threads:
-//    when the game sends its FIRST packet to the JDRetro server (UDP port 60000), three small helper threads are started
-//    (one per processor core). For about 75 seconds they wake up every half second. At a few fixed moments (2, 4, 7, 12, 20,
-//    35 and 75 seconds later) one of them lists every thread of the game: its state, where it stopped (program address),
-//    what it waits for, and the chain of functions that called it. The list is sent to the laptop (UDP port 4405) and ends
-//    up in the tool's log. It only READS memory of the game's thread list; it changes nothing and sends nothing to the internet.
-//
-// Version 0.6 no longer logs the game's own packets and console messages (0.5 did): that logging ran inside the game's own
-// threads, and the last test needs the plugin to stay out of the way as much as possible.
+// 2) NEW in 0.7: a "flight recorder" for the freeze. In the last two tests the game froze right after it accepted the JDRetro
+//    server's login answer, and the helper of version 0.6 never got to report anything. So now:
+//      - when the game sends its FIRST packet to the JDRetro server (UDP port 60000), three small helper threads are started,
+//        one on each processor core of the console;
+//      - they wake up every 40 milliseconds for 3 seconds, then more slowly until about 76 seconds, and each time one of them
+//        sends the laptop a short note about what the game is doing: every thread that is running, and at some moments every
+//        thread of the game (where it is, what it waits for, the chain of functions that called it);
+//      - every note also says which of the three helpers were still alive, so the log shows if one processor core got stuck;
+//      - if the game stops itself with an error message (OSPanic / OSFatal) or crashes (exception), that is reported at once,
+//        before anything else happens.
+//    The notes go to the laptop only (UDP port 4405) and end up in the tool's log. The plugin only READS the game's thread
+//    list; it changes nothing in the game and sends nothing to the internet.
 #ifndef JDR_HOST_TEST
 #include <wups.h>
 #include <coreinit/title.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <coreinit/exception.h>
 #else
 #include "host_shim.h"
 #endif
@@ -30,7 +33,7 @@
 #ifndef JDR_HOST_TEST
 WUPS_PLUGIN_NAME("JDRetro Wii U");
 WUPS_PLUGIN_DESCRIPTION("Lets Just Dance 2015 (Wii U) log in to a private JDRetro server.");
-WUPS_PLUGIN_VERSION("v0.6");
+WUPS_PLUGIN_VERSION("v0.7");
 WUPS_PLUGIN_AUTHOR("JDRetro");
 WUPS_PLUGIN_LICENSE("MIT");
 #endif
@@ -40,12 +43,12 @@ static bool isJustDance() {
     return id == 0x0005000010179100ull;
 }
 
-// Address of the laptop that receives the report (192.168.1.209), UDP port 4405: a raw socket address, 16 bytes.
+// Address of the laptop that receives the notes (192.168.1.209), UDP port 4405: a raw socket address, 16 bytes.
 static const uint8_t LOG_ADDR[16] = {16, 2, 0x11, 0x35, 192, 168, 1, 209, 0, 0, 0, 0, 0, 0, 0, 0};
 
 #ifndef JDR_HOST_TEST
-static volatile int g_started = 0;   // the report helpers are started only once per plugin load
-static void startReporter();       // defined below
+static volatile int g_started = 0;   // the helpers are started only once per plugin load
+static void startReporter();         // defined below
 
 // Needed so the plugin can use the game's own network library for its small report socket. It changes nothing.
 DECL_FUNCTION(int, socket, int family, int type, int proto) {
@@ -53,7 +56,7 @@ DECL_FUNCTION(int, socket, int family, int type, int proto) {
 }
 
 // The game's UDP packets are sent unchanged. The only thing this does: the first packet to port 60000 (the JDRetro server's
-// login port) starts the report helpers once.
+// login port) starts the helpers once.
 DECL_FUNCTION(int, sendto, int fd, const void *buf, int len, int flags, const void *to, int tolen) {
     if (!g_started && to && tolen >= 8 && isJustDance()) {
         const uint8_t *b = (const uint8_t *) to;
@@ -75,6 +78,7 @@ DECL_FUNCTION(int, sendto, int fd, const void *buf, int len, int flags, const vo
 // ---------------------------------------------------------------------------------------------------------------------
 #ifndef JDR_HOST_TEST
 static inline uint32_t rd(uint32_t a) { return *(volatile const uint32_t *) (uintptr_t) a; }
+static inline uint8_t rdb(uint32_t a) { return *(volatile const uint8_t *) (uintptr_t) a; }
 #endif
 
 static const uint32_t JDR_THREAD_TAG = 0x74487244u;
@@ -100,15 +104,37 @@ struct JdrLine {
         while (k) ch(t[--k]);
     }
     void field(const char *name, uint32_t v) { ch(' '); str(name); ch('='); hex(v); }
+    // A text that the game itself passed to OSPanic / OSFatal (a fixed message of the game, not something the plugin invents).
+    void gameText(uint32_t addr, int maxChars) {
+        if (addr < 0x02000000u || addr >= 0x50000000u) { ch('?'); return; }
+        for (int i = 0; i < maxChars; i++) {
+            const uint8_t c = rdb(addr + (uint32_t) i);
+            if (c == 0) break;
+            ch((c >= 0x20 && c < 0x7f) ? (char) c : '.');
+        }
+    }
 };
 
-static int g_fd = -1;   // the socket for the report
+static int g_fd = -1;   // the socket for the notes
 
-static void sendLine(JdrLine &o) {
-    if (g_fd < 0) return;
-    o.text[o.n] = 0;
-    real_sendto(g_fd, o.text, o.n, 0, LOG_ADDR, 16);
+static void sendBytes(const char *p, int n) {
+    if (g_fd < 0 || n <= 0) return;
+    real_sendto(g_fd, p, n, 0, LOG_ADDR, 16);
 }
+
+// Several short lines travel together in one packet (the laptop tool splits them again).
+struct JdrBatch {
+    char buf[1300];
+    int n;
+    void begin() { n = 0; }
+    void flush() { if (n > 0) sendBytes(buf, n); n = 0; }
+    void add(const JdrLine &l) {
+        if (n + l.n + 1 > (int) sizeof(buf)) flush();
+        if (l.n + 1 > (int) sizeof(buf)) return;
+        for (int i = 0; i < l.n; i++) buf[n++] = l.text[i];
+        buf[n++] = '\n';
+    }
+};
 
 // A thread is accepted only if it carries the thread tag. 'p' may point at the thread itself or at its link inside it.
 static void addThread(uint32_t *list, int &cnt, uint32_t p) {
@@ -131,9 +157,25 @@ static int collectThreads(uint32_t *list, uint32_t self) {
     return cnt;
 }
 
-static void describe(JdrLine &o, int run, int idx, uint32_t t) {
+// The chain of functions that called the current one: walks the saved stack frames, but only inside the thread's own stack.
+static void appendBacktrace(JdrLine &o, uint32_t sp, uint32_t thread) {
+    o.str(" bt:");
+    const uint32_t hi = rd(thread + 0x394), lo = rd(thread + 0x398);   // top and bottom of this thread's own stack
+    if (hi > lo && (hi - lo) <= 0x2000000u) {
+        uint32_t s = sp;
+        for (int i = 0; i < JDR_MAX_BACKTRACE; i++) {
+            if ((s & 3) != 0 || s < lo || s + 8 > hi) break;
+            const uint32_t back = rd(s);
+            if ((back & 3) != 0 || back <= s || back < lo || back + 8 > hi) break;
+            o.ch(' '); o.hex(rd(back + 4));
+            s = back;
+        }
+    }
+}
+
+static void describe(JdrLine &o, char tag, int run, int idx, uint32_t t) {
     o.reset();
-    o.str("[JDR] R"); o.dec(run); o.str(" T"); o.dec(idx); o.ch(' '); o.hex(t);
+    o.str("[JDR] "); o.ch(tag); o.dec(run); o.str(" T"); o.dec(idx); o.ch(' '); o.hex(t);
     const uint32_t w = rd(t + 0x324);
     const uint32_t state = (w >> 24) & 0xff;
     o.str(" st="); o.dec((int32_t) state);
@@ -157,73 +199,174 @@ static void describe(JdrLine &o, int run, int idx, uint32_t t) {
         o.field("mx", mx);
         if (plausible(mx)) o.field("ow", rd(mx + 0x1c));   // who owns that mutex
     }
-    o.str(" bt:");
-    const uint32_t hi = rd(t + 0x394), lo = rd(t + 0x398);   // top and bottom of this thread's own stack
-    if (state != 0 && hi > lo && (hi - lo) <= 0x2000000u) {
-        uint32_t s = sp;
-        for (int i = 0; i < JDR_MAX_BACKTRACE; i++) {
-            if ((s & 3) != 0 || s < lo || s + 8 > hi) break;
-            const uint32_t back = rd(s);
-            if ((back & 3) != 0 || back <= s || back < lo || back + 8 > hi) break;
-            o.ch(' '); o.hex(rd(back + 4));
-            s = back;
-        }
-    }
+    if (state != 0) appendBacktrace(o, sp, t); else o.str(" bt:");
 }
 
-static void doReport(int run, uint32_t self) {
+// ---------------------------------------------------------------------------------------------------------------------
+// The schedule: 99 moments ("slots"). 40 ms apart for the first 3 seconds, then slower; the last one is at 76 seconds.
+// ---------------------------------------------------------------------------------------------------------------------
+#ifndef JDR_TICKS_PER_MS
+#define JDR_TICKS_PER_MS 62156          // the console's clock runs at 62,156,250 ticks per second
+#endif
+#ifndef JDR_TIME_DIV
+#define JDR_TIME_DIV 1                  // (only the computer test makes time run faster)
+#endif
+static const int JDR_SLOTS = 99;
+
+static OSTime msTicks(uint32_t ms) { return (OSTime) ms * JDR_TICKS_PER_MS / JDR_TIME_DIV; }
+
+static uint32_t slotMs(int k) {
+    if (k <= 75) return 40u * (uint32_t) k;                       // 40 ms ... 3 s
+    if (k <= 83) return 3000u + 250u * (uint32_t) (k - 75);       // 3.25 s ... 5 s
+    if (k <= 90) return 5000u + 1000u * (uint32_t) (k - 83);      // 6 s ... 12 s
+    if (k <= 98) return 12000u + 3000u * (uint32_t) (k - 90);     // 15 s ... 36 s
+    return 76000u;
+}
+
+// At these moments every thread is listed. At all others only the threads that are running or ready to run.
+static bool isFullSlot(int k) {
+    if (k == 1) return true;
+    if (k <= 72) return (k % 12) == 0;
+    return k == 76 || k == 78 || k == 80 || k == 83 || k == 84 || k == 86 || k == 90 || k == 91 || k == 93 || k == 95 || k == 98 || k == 99;
+}
+
+static volatile uint32_t g_alive[3];                 // for each helper: the last moment it reached
+static volatile uint32_t g_slotTaken[JDR_SLOTS + 2]; // set by the helper that writes the note for a moment
+static uint32_t g_skip[3];                           // the helpers' own threads (not listed)
+static OSTime g_t0;                                  // start time
+
+static bool isSkip(uint32_t t) { return t == g_skip[0] || t == g_skip[1] || t == g_skip[2]; }
+
+static void snapshot(int k, int core) {
     uint32_t list[JDR_MAX_THREADS];
+    const uint32_t self = (uint32_t) (uintptr_t) OSGetCurrentThread();
     const int cnt = collectThreads(list, self);
+    const bool full = isFullSlot(k);
+    const OSTime now = OSGetTime();
     JdrLine o;
-    o.reset(); o.str("[JDR] R"); o.dec(run); o.str(" begin: "); o.dec(cnt); o.str(" threads");
-    sendLine(o);
-    for (int i = 0; i < cnt; i++) { describe(o, run, i, list[i]); sendLine(o); }
-    o.reset(); o.str("[JDR] R"); o.dec(run); o.str(" end");
-    sendLine(o);
+    JdrBatch b;
+    b.begin();
+    o.reset();
+    o.str("[JDR] S"); o.dec(k); o.str(" tk="); o.hex((uint32_t) ((uint64_t) now >> 32)); o.hex((uint32_t) now);
+    o.str(" al="); o.dec((int32_t) g_alive[0]); o.ch(','); o.dec((int32_t) g_alive[1]); o.ch(','); o.dec((int32_t) g_alive[2]);
+    o.str(" n="); o.dec(cnt); o.str(" by=c"); o.dec(core); o.str(full ? " full" : " run");
+    b.add(o);
+    for (int i = 0; i < cnt; i++) {
+        if (isSkip(list[i])) continue;
+        const uint32_t st = (rd(list[i] + 0x324) >> 24) & 0xff;
+        if (!full && st != 1 && st != 2) continue;
+        describe(o, 'S', k, i, list[i]);
+        b.add(o);
+    }
+    b.flush();
+}
+
+// One helper per processor core (core = 0, 1 or 2). Core 1 writes the notes; the others wake up at the same moment (which makes
+// the console save the current state of whatever the game was running on their core) and write the note only if the helper
+// of core 1 has not done it a few milliseconds later. So if one core is stuck, the others still report.
+static int samplerEntry(int core, const char **) {
+    if (core < 0 || core > 2) return 0;
+    for (int k = 1; k <= JDR_SLOTS; k++) {
+        const OSTime target = g_t0 + msTicks(slotMs(k));
+        const OSTime now = OSGetTime();
+        if (target > now) OSSleepTicks(target - now);
+        g_alive[core] = (uint32_t) k;
+        if (now > target + msTicks(500)) continue;               // far too late (the core was stuck): skip this moment
+        OSSleepTicks(msTicks(core == 1 ? 1 : (core == 0 ? 8 : 16)));
+        if (g_slotTaken[k]) continue;
+        g_slotTaken[k] = 1;
+        snapshot(k, core);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Things that must be reported immediately: the game stopping itself, or crashing.
+// ---------------------------------------------------------------------------------------------------------------------
+static void sendNow(const JdrLine &o) {
+    if (g_fd < 0) g_fd = real_socket(2, 2, 0);
+    sendBytes(o.text, o.n);
+}
+
+static volatile int g_inReport = 0;
+
+// An exception (crash) in any thread of the game: the plugin writes down where it happened and lets the system go on as usual.
+static BOOL handleException(OSContext *ctx, const char *kind) {
+    if (g_inReport) return 0;
+    g_inReport = 1;
+    const uint32_t c = (uint32_t) (uintptr_t) ctx;
+    JdrLine o;
+    o.reset();
+    o.str("[JDR] EXC "); o.str(kind);
+    if (plausible(c)) {
+        o.field("srr0", rd(c + 0x98)); o.field("srr1", rd(c + 0x9c)); o.field("lr", rd(c + 0x8c)); o.field("ctr", rd(c + 0x90));
+        o.field("sp", rd(c + 0x0c)); o.field("x0", rd(c + 0xa0)); o.field("x1", rd(c + 0xa4));
+        o.field("r3", rd(c + 0x14)); o.field("r4", rd(c + 0x18)); o.field("r5", rd(c + 0x1c));
+        const uint32_t thread = (uint32_t) (uintptr_t) OSGetCurrentThread();
+        if (plausible(thread)) { o.field("thr", thread); appendBacktrace(o, rd(c + 0x0c), thread); }
+    }
+    sendNow(o);
+    g_inReport = 0;
+    return 0;                                  // 0 = not handled here (a handler that was installed earlier is still asked afterwards)
+}
+#ifndef JDR_HOST_TEST
+typedef BOOL (*JdrExcFn)(OSContext *);
+static JdrExcFn g_prevExc[4];                // whatever handler was installed before ours: it is still called afterwards
+static BOOL onDsi(OSContext *c) { handleException(c, "DSI"); return g_prevExc[0] ? g_prevExc[0](c) : 0; }
+static BOOL onIsi(OSContext *c) { handleException(c, "ISI"); return g_prevExc[1] ? g_prevExc[1](c) : 0; }
+static BOOL onAlign(OSContext *c) { handleException(c, "ALIGN"); return g_prevExc[2] ? g_prevExc[2](c) : 0; }
+static BOOL onProgram(OSContext *c) { handleException(c, "PROGRAM"); return g_prevExc[3] ? g_prevExc[3](c) : 0; }
+
+// Works with both spellings of the toolchain's declaration (first parameter a number or a named type).
+template <typename R, typename A, typename B, typename C>
+static JdrExcFn installOne(R (*setter)(A, B, C), int mode, int type, BOOL (*cb)(OSContext *)) {
+    return (JdrExcFn) setter((A) mode, (B) type, (C) cb);
+}
+static void installExceptionReports() {
+    g_prevExc[0] = installOne(OSSetExceptionCallbackEx, 4, 2, onDsi);       // 4 = all threads on all cores; 2 = data access error
+    g_prevExc[1] = installOne(OSSetExceptionCallbackEx, 4, 3, onIsi);       // 3 = instruction fetch error
+    g_prevExc[2] = installOne(OSSetExceptionCallbackEx, 4, 5, onAlign);     // 5 = alignment error
+    g_prevExc[3] = installOne(OSSetExceptionCallbackEx, 4, 6, onProgram);   // 6 = program error (bad instruction, trap)
+}
+
+// The game stops itself with a message (a failed internal check). The message is sent first, then the game's own function runs.
+DECL_FUNCTION(void, OSPanic, const char *file, uint32_t line, const char *fmt, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    if (!g_inReport && isJustDance()) {
+        g_inReport = 1;
+        JdrLine o;
+        o.reset();
+        o.str("[JDR] PANIC line="); o.dec((int32_t) line);
+        o.str(" file="); o.gameText((uint32_t) (uintptr_t) file, 100);
+        o.str(" fmt="); o.gameText((uint32_t) (uintptr_t) fmt, 100);
+        o.field("a0", a0); o.field("a1", a1); o.field("a2", a2); o.field("a3", a3);
+        sendNow(o);
+        g_inReport = 0;
+    }
+    real_OSPanic(file, line, fmt, a0, a1, a2, a3);
+}
+
+DECL_FUNCTION(void, OSFatal, const char *msg) {
+    if (!g_inReport && isJustDance()) {
+        g_inReport = 1;
+        JdrLine o;
+        o.reset();
+        o.str("[JDR] FATAL msg="); o.gameText((uint32_t) (uintptr_t) msg, 120);
+        sendNow(o);
+        g_inReport = 0;
+    }
+    real_OSFatal(msg);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The helper threads
 // ---------------------------------------------------------------------------------------------------------------------
-static const OSTime JDR_HALF_SECOND = 31078125;         // the console's clock runs at 62,156,250 ticks per second
-static const int JDR_TOTAL_TICKS = 150;                 // 150 x half a second = 75 seconds, then the helpers end by themselves
-static const int JDR_REPORT_AT[] = {4, 8, 14, 24, 40, 70, 150};   // after 2, 4, 7, 12, 20, 35 and 75 seconds
+static OSThread g_thread[3];
+static uint8_t g_stack0[0x4000] __attribute__((aligned(32)));
+static uint8_t g_stack1[0x4000] __attribute__((aligned(32)));
+static uint8_t g_stack2[0x4000] __attribute__((aligned(32)));
 
-#ifndef JDR_HOST_TEST
-static OSThread g_printerThread, g_touch0Thread, g_touch2Thread;
-static uint8_t g_printerStack[0x4000] __attribute__((aligned(32)));
-static uint8_t g_touch0Stack[0x2000] __attribute__((aligned(32)));
-static uint8_t g_touch2Stack[0x2000] __attribute__((aligned(32)));
-
-// Helpers on cores 0 and 2: they only wake up every half second. Waking up with high priority makes the console store the
-// current state of whatever the game was running on that core, so the report shows where it really is.
-static int touchEntry(int, const char **) {
-    for (int i = 0; i < JDR_TOTAL_TICKS; i++) OSSleepTicks(JDR_HALF_SECOND);
-    return 0;
-}
-
-// Helper on core 1: does the same and also writes the reports.
-static int printerEntry(int, const char **) {
-    g_fd = real_socket(2, 2, 0);             // 2 = internet addresses, 2 = datagrams
-    JdrLine o;
-    o.reset(); o.str("[JDR] v0.6 reporter started (reports follow after 2, 4, 7, 12, 20, 35 and 75 seconds)");
-    sendLine(o);
-    const uint32_t self = (uint32_t) (uintptr_t) OSGetCurrentThread();
-    int next = 0, run = 0;
-    for (int tick = 1; tick <= JDR_TOTAL_TICKS; tick++) {
-        OSSleepTicks(JDR_HALF_SECOND);
-        if (next < (int) (sizeof(JDR_REPORT_AT) / sizeof(JDR_REPORT_AT[0])) && tick == JDR_REPORT_AT[next]) {
-            next++; run++;
-            doReport(run, self);
-        }
-    }
-    o.reset(); o.str("[JDR] reporter finished");
-    sendLine(o);
-    return 0;
-}
-
-// Thread attributes: run on exactly one processor core, and clean up by itself when finished. (Written with explicit casts so it
-// compiles with every version of the toolchain headers.)
+// Thread attributes: run on exactly one processor core (coreBit 1, 2 or 4), and clean up by itself when finished. (Written with
+// explicit casts so it compiles with every version of the toolchain headers.)
 static OSThreadAttributes oneCore(int coreBit) {
     return (OSThreadAttributes) (coreBit | (int) OS_THREAD_ATTRIB_DETACHED);
 }
@@ -231,12 +374,18 @@ static OSThreadAttributes oneCore(int coreBit) {
 static void startReporter() {
     if (g_started) return;
     g_started = 1;
-    if (OSCreateThread(&g_touch0Thread, touchEntry, 0, nullptr, g_touch0Stack + sizeof(g_touch0Stack), sizeof(g_touch0Stack), 0,
-                       oneCore((int) OS_THREAD_ATTRIB_AFFINITY_CPU0))) OSResumeThread(&g_touch0Thread);
-    if (OSCreateThread(&g_touch2Thread, touchEntry, 0, nullptr, g_touch2Stack + sizeof(g_touch2Stack), sizeof(g_touch2Stack), 0,
-                       oneCore((int) OS_THREAD_ATTRIB_AFFINITY_CPU2))) OSResumeThread(&g_touch2Thread);
-    if (OSCreateThread(&g_printerThread, printerEntry, 0, nullptr, g_printerStack + sizeof(g_printerStack), sizeof(g_printerStack), 0,
-                       oneCore((int) OS_THREAD_ATTRIB_AFFINITY_CPU1))) OSResumeThread(&g_printerThread);
+    g_t0 = OSGetTime();
+    if (g_fd < 0) g_fd = real_socket(2, 2, 0);             // 2 = internet addresses, 2 = datagrams
+    for (int c = 0; c < 3; c++) g_skip[c] = (uint32_t) (uintptr_t) &g_thread[c];
+    JdrLine o;
+    o.reset();
+    o.str("[JDR] v0.7 recorder started: notes every 40 ms for 3 s, then slower until 76 s; PANIC / FATAL / EXC lines come at once");
+    sendNow(o);
+    installExceptionReports();
+    uint8_t *stacks[3] = {g_stack0, g_stack1, g_stack2};
+    for (int c = 0; c < 3; c++) {
+        if (OSCreateThread(&g_thread[c], samplerEntry, c, nullptr, stacks[c] + 0x4000, 0x4000, 0, oneCore(1 << c))) OSResumeThread(&g_thread[c]);
+    }
 }
 
 DECL_FUNCTION(int, AcquireIndependentServiceToken__Q2_2nn3actFPcPCc, char *token, const char *clientId) {
@@ -249,5 +398,7 @@ DECL_FUNCTION(int, AcquireIndependentServiceToken__Q2_2nn3actFPcPCc, char *token
 
 WUPS_MUST_REPLACE(socket, WUPS_LOADER_LIBRARY_NSYSNET, socket);
 WUPS_MUST_REPLACE(sendto, WUPS_LOADER_LIBRARY_NSYSNET, sendto);
+WUPS_MUST_REPLACE(OSPanic, WUPS_LOADER_LIBRARY_COREINIT, OSPanic);
+WUPS_MUST_REPLACE(OSFatal, WUPS_LOADER_LIBRARY_COREINIT, OSFatal);
 WUPS_MUST_REPLACE(AcquireIndependentServiceToken__Q2_2nn3actFPcPCc, WUPS_LOADER_LIBRARY_NN_ACT, AcquireIndependentServiceToken__Q2_2nn3actFPcPCc);
 #endif
